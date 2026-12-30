@@ -371,14 +371,15 @@ static u32 limitSize (u32 dest, u32 size, u32 start, u32 end) {
 }
 
 // The firmware turns the encryption on in the header, and asks the card for its id all the time to see if it was removed.
-// Turn both off, for cards which only take commands without encryption by then. Returns if both were found
-static bool patchUnencryptedCard (void) {
+// Turn off asking for cards which can stop to answer, and both for cards which only take commands without encryption by then.
+// Returns if all of it was found
+static bool patchCardCheck (bool unencrypted) {
 	u16* code = (u16*)bootParams.boot9.ramaddr;
-	bool flags = false, poll = false;
+	bool flags = !unencrypted, poll = false;
 
 	for (u32 i = 1; i + 5 <= bootParams.boot9.size/sizeof(u16); i++) {
 		// ldr r2, =0x027FFE60; ldr r1, [r2]; ldr r0, =0x406000; orr r1, r0; str r1, [r2]
-		if ((code[i-1] >> 8) == 0x4A && code[i] == 0x6811 && (code[i+1] >> 8) == 0x48 && code[i+2] == 0x4301 && code[i+3] == 0x6011) {
+		if (unencrypted && (code[i-1] >> 8) == 0x4A && code[i] == 0x6811 && (code[i+1] >> 8) == 0x48 && code[i+2] == 0x4301 && code[i+3] == 0x6011) {
 			// ldr takes the value from after the code
 			const u32* address = (u32*)(((u32)&code[i-1] + 4) & ~3) + (code[i-1] & 0xFF);
 			const u32* value = (u32*)(((u32)&code[i+1] + 4) & ~3) + (code[i+1] & 0xFF);
@@ -441,7 +442,7 @@ u32 arm7_loadBinary (void) {
 	errorCode = cardInit(&cardHeader, &chipID, bootParams.cardHeader, bootParams.cardChipID,
 		bootParams.isDsi && (REG_SCFG_EXT & BIT(31)));
 	if (errorCode)return errorCode;
-	if (cardUnencrypted && !patchUnencryptedCard())return ERR_FIRMNOTFOUND;
+	if (cardUnencrypted && !patchCardCheck(true))return ERR_FIRMNOTFOUND;
 
 	ndsHeader = (tNDSHeader*)NDS_HEADER;
 	*ndsHeader = *(tNDSHeader*)&cardHeader;
@@ -455,17 +456,14 @@ u32 arm7_loadBinary (void) {
 	// that is patched out (see fwpatch.c) because it would erase what we load here.
 	for (vu32* p = (vu32*)CART_RAM_START; p < (vu32*)CART_RAM_END; p++) *p = 0;
 
-	// Has to be the first read from the card
+	// Has to be the first that is read from the card
 	u32 bannerSize = 0;
 	u16* bannerRead = findBannerRead(&bannerSize);
 	if (!ndsHeader->bannerOffset) bannerRead = NULL;
-	if (bannerRead) cardRead(ndsHeader->bannerOffset, (u32*)(BANNER_END - bannerSize), bannerSize);
-
 	u32 arm9Dest = (u32)ndsHeader->arm9destination;
 	u32 arm9Size = limitSize(arm9Dest, ndsHeader->arm9binarySize, CART_RAM_START, CART_ARM9_END);
 	// The bios skips arm9 binaries before the secure area. Some flashcarts only use the arm7 binary
 	if (ndsHeader->arm9romOffset < CARD_SECURE_AREA_OFFSET) arm9Size = 0;
-	cardRead(ndsHeader->arm9romOffset, (u32*)arm9Dest, arm9Size);
 
 	// The header must keep the real arm7 address. The firmware reads it on startup, points the header at the staging
 	// area by itself, and moves the binary to the real address when the game is started.
@@ -477,7 +475,17 @@ u32 arm7_loadBinary (void) {
 	} else {
 		arm7Size = limitSize(arm7Dest, arm7Size, CART_RAM_START, CART_RAM_END);
 	}
-	cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
+
+	// If the card stops to answer, start it again and read everything again
+	for (int i = 1; ; i++) {
+		if (bannerRead) cardRead(ndsHeader->bannerOffset, (u32*)(BANNER_END - bannerSize), bannerSize);
+		cardRead(ndsHeader->arm9romOffset, (u32*)arm9Dest, arm9Size);
+		cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
+		if (cardAlive(chipID)) break;
+		if (i == 12) return ERR_LOAD_OTHR;	// starting it with wrong data would only give a white screen
+		if (!cardReopen(&cardHeader, &chipID, i & 1)) break;
+	}
+	if (cardUnreliable && !cardUnencrypted) patchCardCheck(false);
 
 	// Leave it to the firmware if the arm7 binary has overwritten it
 	if (bannerRead && arm7Dest + arm7Size <= BANNER_END - bannerSize) patchBannerRead(bannerRead);

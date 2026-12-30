@@ -29,6 +29,7 @@
 #define CARD_DATA_OFFSET (0x8000)
 #define CARD_EARLY_MAX (0x10000)	// how far a card can be loaded before the memory is ready for it
 #define CARD_DATA_BLOCK_SIZE (0x200)
+#define SECURE_COPIES (0x02200000)	// for comparing, cleared before the card is loaded
 
 
 typedef struct sNDSHeaderExt {
@@ -129,6 +130,9 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 
 // The card only works without KEY2 encryption, so the firmware must not use it either
 extern bool cardUnencrypted;
+extern bool cardUnreliable;		// its data can have wrong bits
+bool cardAlive (u32 chipID);
+bool cardReopen (tNDSHeaderExt* ndsHeader, u32* chipID, bool slow);
 
 void cardRead (u32 src, u32* dest, size_t size);
 

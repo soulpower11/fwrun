@@ -40,14 +40,24 @@ static u32 portFlags = 0;
 static u32 headerData[CARD_NDS_HEADER_SIZE/sizeof(u32)] = {0};
 static u32 secureArea[(CARD_EARLY_MAX - CARD_SECURE_AREA_OFFSET)/sizeof(u32)];
 static bool skipDelay = false;		// some flashcarts were only made to work without the secure area delay
-static bool noGapClock;		// no clock pulses in the gaps of KEY1 commands, also for the older chip type
+static bool noGapClock = false;		// no clock pulses in the gaps of KEY1 commands, also for the older chip type
 static u32 secureEnd = CARD_DATA_OFFSET;	// secureArea has the card up to here. Normally only the secure area
+static bool fastSecure = false;	// read the secure area with the faster clock, even if the header has the slower one
+static bool keepSecure = false;	// secureArea is right, so dont change it any more
+static u32 readBuffer[0x2000/sizeof(u32)];
+static u32 firstBlock[CARD_DATA_BLOCK_SIZE/sizeof(u32)];	// was read to see if the card works, see openCard
+static u32 firstBlockSrc = 0;
+static bool canRestart = false;
+static bool slowRead = false;
+bool cardUnreliable = false;
 
 static const u8 cardSeedBytes[] = {0xE8, 0x4D, 0x5A, 0xB1, 0x17, 0x8F, 0x99, 0xD5};
 
+static u32 randomSeed = 0;
 static u32 getRandomNumber(void) {
-	return 4;	// chosen by fair dice roll.
-				// guaranteed to be random.
+	if (!randomSeed) return 4;	// chosen by fair dice roll.
+	randomSeed = randomSeed * 1664525 + 1013904223;
+	return randomSeed >> 8;
 }
 
 void decryptSecureArea (u32 gameCode, u32* secureArea, int iCardDevice)
@@ -156,7 +166,15 @@ static void key1Command (u8 command, u32 block, u32 flags, u32* dest, u32 size, 
 
 	if (!normalChip) {
 		cardDelay(readTimeout);
-		cardPolledTransfer(flags | (size ? CARD_BLK_SIZE(4) | (noGapClock ? 0 : CARD_SEC_LARGE) : 0), dest, size/sizeof(u32), cmdData);
+		if (size && noGapClock) {
+			// The card still sends the bytes of the gaps, so they come with the data
+			cardPolledTransfer(flags | CARD_BLK_SIZE(5), readBuffer, sizeof(readBuffer)/sizeof(u32), cmdData);
+			for (u32 i = 0; dest != readBuffer && i < size/CARD_DATA_BLOCK_SIZE; i++) {
+				tonccpy(dest + i * (CARD_DATA_BLOCK_SIZE/sizeof(u32)), (u8*)readBuffer + 0x910 + i * (CARD_DATA_BLOCK_SIZE + 0x18), CARD_DATA_BLOCK_SIZE);
+			}
+			return;
+		}
+		cardPolledTransfer(flags | (size ? CARD_BLK_SIZE(4) | CARD_SEC_LARGE : 0), dest, size/sizeof(u32), cmdData);
 		return;
 	}
 
@@ -252,7 +270,7 @@ static void unlockCard (const tNDSHeaderExt* ndsHeader) {
 	u32 key1Flags = CARD_ACTIVATE | CARD_nRESET | clock | CARD_DELAY1(gap1 + gap2);
 	if (!normalChip && !noGapClock) key1Flags |= CARD_SEC_LARGE;
 	u32 secureFlags = CARD_ACTIVATE | CARD_nRESET | CARD_SEC_EN | CARD_SEC_DAT
-		| (ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
+		| (fastSecure ? 0 : ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
 	u16 readTimeout = ndsHeader->readTimeout;
 
 	// 3Ciiijjj xkkkkkxx - Activate KEY1 Encryption Mode
@@ -283,21 +301,24 @@ static void unlockCard (const tNDSHeaderExt* ndsHeader) {
 	if (hasSecureArea) {
 		for (u32 block = arm9Src >> 12; block < (CARD_DATA_OFFSET >> 12); block++) {
 			key1Command (CARD_CMD_SECURE_READ, block, secureFlags,
-				secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32), 0x1000, readTimeout);
+				keepSecure ? readBuffer : secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32), 0x1000, readTimeout);
 		}
 	}
 
 	// Alllliii jjjkkkkk - Enter Main Data Mode
 	key1Command (CARD_CMD_DATA_MODE, 0, key1Flags, NULL, 0, readTimeout);
+}
 
-	if (hasSecureArea) {
-		u32* start = secureArea + ((arm9Src & ~0xFFF) - CARD_SECURE_AREA_OFFSET)/sizeof(u32);
-		decryptSecureArea (((GameCode*)ndsHeader->gameCode)->key, start, 0);
+// The encrypted part of the secure area, after it was read
+static void finishSecureArea (const tNDSHeaderExt* ndsHeader) {
+	u32 arm9Src = ndsHeader->arm9romOffset;
+	if (arm9Src < CARD_SECURE_AREA_OFFSET || arm9Src >= CARD_DATA_OFFSET) return;
+	u32* start = secureArea + ((arm9Src & ~0xFFF) - CARD_SECURE_AREA_OFFSET)/sizeof(u32);
+	decryptSecureArea (((GameCode*)ndsHeader->gameCode)->key, start, 0);
 
-		// Clear the tag if there is one, otherwise destroy the encrypted part. Not an error, flashcarts dont have it
-		bool hasTag = (start[0] == 0x72636e65 /*'encr'*/ && start[1] == 0x6a624f79 /*'yObj'*/);
-		for (int i = 0; i < (hasTag ? 2 : 0x200); i++) start[i] = 0xe7ffdeff;
-	}
+	// Clear the tag if there is one, otherwise destroy the encrypted part. Not an error, flashcarts dont have it
+	bool hasTag = (start[0] == 0x72636e65 /*'encr'*/ && start[1] == 0x6a624f79 /*'yObj'*/);
+	for (int i = 0; i < (hasTag ? 2 : 0x200); i++) start[i] = 0xe7ffdeff;
 }
 
 // Go to main data mode with the header that was read. Returns if the card answers there
@@ -311,7 +332,20 @@ static bool openCard (tNDSHeaderExt* ndsHeader, u32* chipID) {
 	// flags for it on as well, as they can be missing in the header
 	portFlags = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR)) | CARD_SEC_CMD | CARD_SEC_EN | CARD_SEC_DAT;
 
+	if (slowRead) portFlags |= CARD_CLK_SLOW;
+
 	unlockCard(ndsHeader);
+
+	// These only answer after some time, and if the first command is a read. They give out their data in a fixed order, so
+	// this has to be the data that is needed first
+	firstBlockSrc = 0;
+	if (noGapClock) {
+		waitFrames(60);
+		if (ndsHeader->bannerOffset >= CARD_DATA_OFFSET) {
+			cardRead(ndsHeader->bannerOffset, firstBlock, CARD_DATA_BLOCK_SIZE);
+			firstBlockSrc = ndsHeader->bannerOffset;
+		}
+	}
 
 	// B8 - 3rd Get ROM Chip ID. The firmware keeps comparing this with the stored id to see if the card was removed, so
 	// store this one. Flashcarts dont always return the same id as for the first command
@@ -355,12 +389,98 @@ static bool openCardUnencrypted (tNDSHeaderExt* ndsHeader, u32* chipID) {
 	if (arm9End > CARD_DATA_OFFSET) cardRead(CARD_DATA_OFFSET, secureArea + CARD_SECURE_AREA_SIZE/sizeof(u32), arm9End - CARD_DATA_OFFSET);
 	cardRead(arm7Start, secureArea + (arm7Start - CARD_SECURE_AREA_OFFSET)/sizeof(u32), ndsHeader->arm7binarySize);
 	readMainID();
+	finishSecureArea(ndsHeader);
 
 	ndsHeader->cardControl13 = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR | CARD_SEC_CMD | CARD_SEC_DAT)) | CARD_CLK_SLOW;
 	if (!waitR4(ndsHeader->cardControl13, *chipID)) return false;
 	secureEnd = arm7End;
 	cardUnencrypted = true;
 	return true;
+}
+
+static bool secureValid (const tNDSHeaderExt* ndsHeader) {
+	u32 arm9Src = ndsHeader->arm9romOffset;
+	return swiCRC16(0xFFFF, (u8*)secureArea + arm9Src - CARD_SECURE_AREA_OFFSET, CARD_DATA_OFFSET - arm9Src) == ndsHeader->secureCRC16;
+}
+
+// Start the card again with the settings that worked
+static bool restartCard (tNDSHeaderExt* ndsHeader, u32* chipID) {
+	powerCycleSlot(30);
+	return readHeader(chipID, 30, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID);
+}
+
+// Some flashcarts stop to answer while they are read. Returns if the card still works
+bool cardAlive (u32 chipID) {
+	return cardUnencrypted || idIsStable(chipID);
+}
+
+// Start the card again, to read it from the beginning
+bool cardReopen (tNDSHeaderExt* ndsHeader, u32* chipID, bool slow) {
+	if (!canRestart) return false;
+	cardUnreliable = true;
+	slowRead = slow;
+	for (int i = 0; i < 4; i++) {
+		if (restartCard(ndsHeader, chipID)) return true;
+	}
+	return false;
+}
+
+// Some flashcarts have wrong bits in what they send, not always the same ones. Read the secure area until its checksum is
+// right, or take for each bit what most of the reads have. The bits that are wrong depend on the encryption and the clock,
+// so change these. Flashcarts can have a wrong checksum in the header, so it is also right if it is the same twice.
+static int finishCard (tNDSHeaderExt* ndsHeader, u32* chipID, bool canPowerCycle) {
+	cardUnreliable = noGapClock;
+	canRestart = canPowerCycle;
+	u32 arm9Src = ndsHeader->arm9romOffset;
+	bool open = true;
+
+	if (arm9Src >= CARD_SECURE_AREA_OFFSET && arm9Src < CARD_DATA_OFFSET && canPowerCycle) {
+		bool valid = secureValid(ndsHeader);
+		int count = 0;
+		for (int i = 0; !valid && i < 8; i++) {
+			// Not used by anything until the card is loaded
+			u32* copies = (u32*)SECURE_COPIES;
+			const u32 words = CARD_SECURE_AREA_SIZE/sizeof(u32);
+			if (open) {
+				bool same = false;
+				for (int k = 0; k < count && !same; k++) {
+					same = true;
+					for (u32 w = 0; w < words && same; w++) same = copies[k * words + w] == secureArea[w];
+				}
+				if (same) break;
+				tonccpy(copies + count * words, secureArea, CARD_SECURE_AREA_SIZE);
+				count++;
+				if (count > 2) {
+					for (u32 w = 0; w < words; w++) {
+						u32 most = 0;
+						for (u32 bit = 1; bit; bit <<= 1) {
+							int set = 0;
+							for (int k = 0; k < count; k++) if (copies[k * words + w] & bit) set++;
+							if (set * 2 > count) most |= bit;
+						}
+						secureArea[w] = most;
+					}
+					if (secureValid(ndsHeader)) { cardUnreliable = true; break; }
+				}
+			}
+			if (i == 7) {
+				if (!open) tonccpy(secureArea, copies, CARD_SECURE_AREA_SIZE);
+				cardUnreliable = true;
+				break;
+			}
+			randomSeed = (i & 1) ? 0 : (REG_VCOUNT << 8 | i) + 1;
+			fastSecure = i & 2;
+			open = restartCard(ndsHeader, chipID);
+			valid = open && secureValid(ndsHeader);
+			if (valid) cardUnreliable = true;
+		}
+	}
+	randomSeed = 0;
+	fastSecure = false;
+	finishSecureArea(ndsHeader);
+	keepSecure = true;
+	for (int i = 0; !open && i < 4; i++) open = restartCard(ndsHeader, chipID);
+	return open ? ERR_NONE : ERR_LOAD_OTHR;
 }
 
 // Wait until there is a card in the slot, or none, for half a second. (DSi only)
@@ -394,12 +514,12 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 		return ERR_HEAD_CRC;
 	}
 
-	if (openCard(ndsHeader, chipID) || !canPowerCycle) return ERR_NONE;
+	if (openCard(ndsHeader, chipID) || !canPowerCycle) return finishCard(ndsHeader, chipID, canPowerCycle);
 
 	// Some flashcarts have the older chip type in their id, but dont expect the clock pulses in the gaps that it has
 	noGapClock = true;
 	powerCycleSlot(30);
-	if (readHeader(chipID, 30, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
+	if (readHeader(chipID, 30, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return finishCard(ndsHeader, chipID, true);
 	noGapClock = false;
 
 	for (int i = 0; i < 3; i++) {
@@ -409,7 +529,7 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 
 	// Try it again after a longer time without power
 	powerCycleSlot(120);
-	if (readHeader(chipID, 60, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
+	if (readHeader(chipID, 60, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return finishCard(ndsHeader, chipID, true);
 
 	// Some flashcarts only work after they were taken out
 	for (int count = 0; count < 3; count++) {
@@ -420,7 +540,7 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 			skipDelay = i & 1;
 			noGapClock = i & 2;
 			powerCycleSlot(i ? 30 : 0);
-			if (readHeader(chipID, 15 + i * 15, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
+			if (readHeader(chipID, 15 + i * 15, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return finishCard(ndsHeader, chipID, true);
 		}
 		skipDelay = noGapClock = false;
 		powerCycleSlot(30);
@@ -444,9 +564,14 @@ void cardRead (u32 src, u32* dest, size_t size)
 
 	while (size > 0) {
 		readSize = size < CARD_DATA_BLOCK_SIZE ? size : CARD_DATA_BLOCK_SIZE;
-		cardParamCommand (CARD_CMD_DATA_READ, src,
-			portFlags | CARD_ACTIVATE | CARD_nRESET | CARD_BLK_SIZE(1),
-			dest, (readSize + 3)/sizeof(*dest));	// length is in words
+		if (firstBlockSrc && src == firstBlockSrc) {
+			tonccpy (dest, firstBlock, readSize);
+			firstBlockSrc = 0;
+		} else {
+			cardParamCommand (CARD_CMD_DATA_READ, src,
+				portFlags | CARD_ACTIVATE | CARD_nRESET | CARD_BLK_SIZE(1),
+				dest, (readSize + 3)/sizeof(*dest));	// length is in words
+		}
 		src += readSize;
 		dest += readSize/sizeof(*dest);
 		size -= readSize;
