@@ -50,20 +50,7 @@ typedef struct {
 	// what the arm9 read from the card, only set if the header checksum is right
 	u32 cardChipID;
 	u32 cardHeader[0x200/4];
-	// program to start instead of the one in the card, arm9 is only set if there is one
-	struct {
-		u32 source;
-		u32 execute;
-		u32 destination;
-		u32 size;
-	} loader9, loader7;
-	u32 loaderUnencrypted;	// only for a card that doesnt take encrypted commands
 } fwunpackParams;
-
-// Where the program to start instead of the one in the card is kept, until the bootloader puts it in its place
-#define LOADER_START 0x02240000
-#define LOADER_END 0x022C0000
-#define LOADER_ARM7_MAX 0x40000
 
 // Location of the user settings offset (in units of 8 bytes) in the flash header
 #define FW_USER_SETTINGS_PTR 0x20

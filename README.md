@@ -56,9 +56,6 @@ fwrun works without fwrun.ini. to change something, copy the [fwrun.ini](fwrun.i
 - `skip_health_safety`: `1` goes to the menu without the health and safety page. this only changes the firmware in memory
 
 
-## flashcarts that need a loader
-the r4 of r4-dsl.net can't be read the normal way on a dsi. if its own program stays white, fwrun can start a loader from the sd card instead. put `R4DS_DSL.nds` from ntr launcher in a folder called `cards` in the fwrun folder. it is not used for cards that can be read normally
-
 ## special thanks
 
 - chishm (fwunpack (used to parse the firmware header and unpack firmware.bin))
