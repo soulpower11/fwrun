@@ -77,6 +77,8 @@ extern void arm7_reset (void);
 #define CART_ARM7_TEMP		0x022C0000	// arm7 binaries for 0x02300000 and up are staged here until the game is started
 #define CART_ARM7_TEMP_SIZE	0x00040000
 #define CART_RAM_END		0x02300000	// firmware menu is above this
+#define BANNER_END			0x02300000	// the icon is kept before this until the firmware takes it
+#define BANNER_MAX			0x00000A40
 #define REG_GPIO_WIFI *(vu16*)0x4004C04
 #define BASE_DELAY (100)
 
@@ -394,6 +396,42 @@ static bool patchUnencryptedCard (void) {
 	return flags && poll;
 }
 
+// The firmware reads the icon and title from the card, then the arm9 and arm7 binaries. Some flashcarts give out their data
+// in that order, whatever address is asked for. We load the binaries before the firmware runs, so read the icon before that
+// and let the firmware take it from BANNER_END - size, instead of reading it a second time.
+// Returns the place in the code to change, and its size
+static u16* findBannerRead (u32* size) {
+	u16* code = (u16*)bootParams.boot9.ramaddr;
+
+	for (u32 i = 0; i + 12 <= bootParams.boot9.size/sizeof(u16); i++) {
+		// mov r0, r5; ldr r1, =size; blx invalidate_cache; ldr r0, =0x027FFE68; ldr r0, [r0]; mov r1, r5; ldr r2, =size; bl read_card
+		if (code[i] != 0x1C28 || (code[i+1] >> 8) != 0x49 || (code[i+4] >> 8) != 0x48 || code[i+5] != 0x6800
+			|| code[i+6] != 0x1C29 || (code[i+7] >> 8) != 0x4A || (code[i+8] >> 11) != 0x1E) continue;
+		// ldr takes the value from after the code
+		const u32* size1 = (u32*)(((u32)&code[i+1] + 4) & ~3) + (code[i+1] & 0xFF);
+		const u32* address = (u32*)(((u32)&code[i+4] + 4) & ~3) + (code[i+4] & 0xFF);
+		const u32* size2 = (u32*)(((u32)&code[i+7] + 4) & ~3) + (code[i+7] & 0xFF);
+		if (*address != NDS_HEADER + 0x68 || *size1 != *size2 || *size1 > BANNER_MAX || (*size1 & 3)) continue;
+		*size = *size1;
+		return &code[i];
+	}
+	return NULL;
+}
+
+static void patchBannerRead (u16* code) {
+	const u16 load = code[7];
+	// the same value from another place. pc is rounded down to a multiple of 4
+	code[0] = load + ((((u32)&code[7] + 4) & ~3) - (((u32)&code[0] + 4) & ~3))/sizeof(u32);	// ldr r2, =size
+	code[1] = 0x2300 | (BANNER_END >> 20);	// mov r3, #0x23
+	code[2] = 0x051B;	// lsl r3, #20
+	code[3] = 0x1A9B;	// sub r3, r3, r2
+	code[4] = 0x3A04;	// copy: sub r2, #4
+	code[5] = 0x5898;	// ldr r0, [r3, r2]
+	code[6] = 0x50A8;	// str r0, [r5, r2]
+	code[7] = 0xD1FB;	// bne copy
+	code[8] = code[9] = 0x46C0;	// nop
+}
+
 // The start program of such a card has the port setting for its commands with encryption, so it would stop the card too, and
 // wait for it forever. Give it the one without encryption, as the loader for this card in NTR Launcher has
 static void patchUnencryptedPort (u32* code, u32 size, u32 port) {
@@ -435,8 +473,8 @@ u32 arm7_loadBinary (void) {
 	ndsHeader = (tNDSHeader*)NDS_HEADER;
 	*ndsHeader = *(tNDSHeader*)&cardHeader;
 
-	const bool useLoader = bootParams.loader9.source && !loaderMismatch()
-		&& (cardUnencrypted || !bootParams.loaderUnencrypted);
+	// Other cards give out their own program
+	const bool useLoader = cardUnencrypted && bootParams.loader9.source && !loaderMismatch();
 	if (useLoader) startLoader();
 	if (cardUnencrypted) ndsHeader->bannerOffset = 0;	// the firmware would ask the card for it, which has no answer
 	if (useLoader || cardUnencrypted) ndsHeader->headerCRC16 = swiCRC16(0xFFFF, ndsHeader, 0x15E);
@@ -447,6 +485,12 @@ u32 arm7_loadBinary (void) {
 		if (useLoader && p == (vu32*)LOADER_START) p = (vu32*)LOADER_END;
 		*p = 0;
 	}
+
+	// Has to be the first read from the card
+	u32 bannerSize = 0;
+	u16* bannerRead = findBannerRead(&bannerSize);
+	if (!ndsHeader->bannerOffset) bannerRead = NULL;
+	if (bannerRead) cardRead(ndsHeader->bannerOffset, (u32*)(BANNER_END - bannerSize), bannerSize);
 
 	u32 arm9Dest = (u32)ndsHeader->arm9destination;
 	u32 arm9Size = limitSize(arm9Dest, ndsHeader->arm9binarySize, CART_RAM_START, CART_ARM9_END);
@@ -474,6 +518,9 @@ u32 arm7_loadBinary (void) {
 	} else {
 		cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
 	}
+
+	// Leave it to the firmware if the arm7 binary has overwritten it
+	if (bannerRead && arm7Dest + arm7Size <= BANNER_END - bannerSize) patchBannerRead(bannerRead);
 
 	if (cardUnencrypted && !useLoader) {
 		patchUnencryptedPort((u32*)arm9Dest, arm9Size, cardHeader.cardControl13);

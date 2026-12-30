@@ -57,13 +57,7 @@ fwrun works without fwrun.ini. to change something, copy the [fwrun.ini](fwrun.i
 
 
 ## flashcarts that need a loader
-some flashcarts have no program that works on a dsi, so they stay white when they are started from the menu. for those, fwrun can start a loader from the sd card instead. put it in a folder called `cards` in the fwrun folder, with the game code of the card as its name:
-
-- r4-dsl.net: `cards/R4DS_DSL.nds`, the file from ntr launcher with the same name
-- r4i sdhc v2.10t and v2.0: `cards/ALXE.nds`, which is `v2.10T.nds`
-
-a real game with the same game code would start the loader too. if fwrun asks for it, take the card out and put it back in
-
+the r4 of r4-dsl.net can't be read the normal way on a dsi. if its own program stays white, fwrun can start a loader from the sd card instead. put `R4DS_DSL.nds` from ntr launcher in a folder called `cards` in the fwrun folder. it is not used for cards that can be read normally
 
 ## special thanks
 

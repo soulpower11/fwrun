@@ -41,6 +41,7 @@ static u32 headerData[CARD_NDS_HEADER_SIZE/sizeof(u32)] = {0};
 static u32 secureArea[(CARD_KEY1_MAX - CARD_SECURE_AREA_OFFSET)/sizeof(u32)];
 static bool secureLoaded = false;	// secureArea is already filled, so leave it as it is
 static bool skipDelay = false;		// some flashcarts were only made to work without the secure area delay
+static bool noGapClock;		// no clock pulses in the gaps of KEY1 commands, also for the older chip type
 static u32 secureEnd = CARD_DATA_OFFSET;	// normally only the secure area is read in KEY1 mode, see cardInit
 
 static const u8 cardSeedBytes[] = {0xE8, 0x4D, 0x5A, 0xB1, 0x17, 0x8F, 0x99, 0xD5};
@@ -156,7 +157,7 @@ static void key1Command (u8 command, u32 block, u32 flags, u32* dest, u32 size, 
 
 	if (!normalChip) {
 		cardDelay(readTimeout);
-		cardPolledTransfer(flags | (size ? CARD_BLK_SIZE(4) | CARD_SEC_LARGE : 0), dest, size/sizeof(u32), cmdData);
+		cardPolledTransfer(flags | (size ? CARD_BLK_SIZE(4) | (noGapClock ? 0 : CARD_SEC_LARGE) : 0), dest, size/sizeof(u32), cmdData);
 		return;
 	}
 
@@ -251,7 +252,7 @@ static bool unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 	if (gap1 < 0x8F8) gap1 = 0x8F8;
 	if (gap2 < 0x18) gap2 = 0x18;
 	u32 key1Flags = CARD_ACTIVATE | CARD_nRESET | clock | CARD_DELAY1(gap1 + gap2);
-	if (!normalChip) key1Flags |= CARD_SEC_LARGE;
+	if (!normalChip && !noGapClock) key1Flags |= CARD_SEC_LARGE;
 	u32 secureFlags = CARD_ACTIVATE | CARD_nRESET | CARD_SEC_EN | CARD_SEC_DAT
 		| (slow ? CARD_CLK_SLOW : ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
 	u16 readTimeout = ndsHeader->readTimeout;
@@ -398,7 +399,9 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 {
 	// The card is held in reset since the arm9 handed it over, as our ROMCTRL is still 0.
 	// Release it, and give it time to start before talking to it. Flashcarts can be slow.
-	bool valid = readHeader(chipID, 8, CARD_BLK_SIZE(5));
+	// On a DSi also turn it off, so that it starts the same way as when a DS is turned on
+	if (canPowerCycle) powerCycleSlot(30);
+	bool valid = readHeader(chipID, canPowerCycle ? 30 : 8, CARD_BLK_SIZE(5));
 
 	// Some flashcarts dont start over from only a reset
 	for (int i = 1; !valid && canPowerCycle && i < 3; i++) {
@@ -415,6 +418,13 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 	}
 
 	if (openCard(ndsHeader, chipID) || !canPowerCycle) return ERR_NONE;
+
+	// Some flashcarts have the older chip type in their id, but dont expect the clock pulses in the gaps that it has
+	noGapClock = true;
+	powerCycleSlot(30);
+	if (readHeader(chipID, 30, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
+	noGapClock = false;
+
 	if (openCardUnencrypted(ndsHeader, chipID)) return ERR_NONE;
 	cardUnencrypted = secureLoaded = false;
 	secureEnd = CARD_DATA_OFFSET;
@@ -430,10 +440,11 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 		waitCard(true);
 		for (int i = 0; i < 4; i++) {
 			skipDelay = i & 1;
+			noGapClock = i & 2;
 			powerCycleSlot(i ? 30 : 0);
 			if (readHeader(chipID, 15 + i * 15, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
 		}
-		skipDelay = false;
+		skipDelay = noGapClock = false;
 		if (openCardUnencrypted(ndsHeader, chipID)) return ERR_NONE;
 		cardUnencrypted = secureLoaded = false;
 		secureEnd = CARD_DATA_OFFSET;
