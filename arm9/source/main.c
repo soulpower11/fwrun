@@ -6,6 +6,7 @@
 #include <nds.h>
 #include <string.h>
 #include <fat.h>
+#include <unistd.h>
 
 #include "config.h"
 #include "fwpatch.h"
@@ -103,6 +104,54 @@ void warn(const char* message) {
 #ifndef DEBUGMODE
 	HideText();
 #endif
+}
+
+static bool readLoaderPart(FILE* file, const u32* header, u32 source) {
+	return !fseek(file, header[0], SEEK_SET) && fread((void*)source, 1, header[3], file) == header[3];
+}
+
+// Some flashcarts have no program that works on a DSi. For those, a loader from the SD card can be started when the card is
+// chosen in the menu. It is named after the game code in the header of the card
+static void loadLoader(const u32* cardHeader) {
+	const char* code = (const char*)cardHeader + 0xC;
+	for (int i = 0; i < 4; i++) {
+		if (!((code[i] >= 'A' && code[i] <= 'Z') || (code[i] >= '0' && code[i] <= '9'))) return;
+	}
+	char name[20];
+	// The R4 of r4-dsl.net has the same game code as other R4s
+	bool r4dsl = !memcmp(code, "ASMA", 4) && cardHeader[0x60/4] == 0x00586000 && cardHeader[0x6C/4] >> 16 == 0x201E;
+	if (r4dsl) strcpy(name, "cards/R4DS_DSL.nds");
+	else snprintf(name, sizeof(name), "cards/%.4s.nds", code);
+	FILE* file = openDataFile(name);
+	if (!file) return;
+
+	// for both cpus: offset in the file, start address, address, size
+	u32 header[0x40/sizeof(u32)];
+	const u32* arm9 = header + 0x20/sizeof(u32);
+	const u32* arm7 = header + 0x30/sizeof(u32);
+	bool valid = fread(header, 1, sizeof(header), file) == sizeof(header)
+		&& arm9[3] && arm7[3] && arm7[3] <= LOADER_ARM7_MAX && arm9[3] <= LOADER_END - LOADER_START - LOADER_ARM7_MAX
+		&& arm9[2] >= 0x02000000 && arm9[2] < LOADER_START && arm9[3] <= LOADER_START - arm9[2]
+		&& arm7[2] >= 0x02300000		// the bootloader puts it somewhere else until it is started
+		&& !((arm9[2] | arm7[2]) & 3)
+		&& (u32)sbrk(0) <= LOADER_START - 0x10000;	// not in use by malloc
+
+	u32 source7 = LOADER_START + ((arm9[3] + 0x1F) & ~0x1F);
+	if (valid) valid = readLoaderPart(file, arm9, LOADER_START) && readLoaderPart(file, arm7, source7);
+	fclose(file);
+	if (!valid) {
+		warn("The loader for this card can't\nbe used. Starting without it.");
+		return;
+	}
+	params.loader9.source = LOADER_START;
+	params.loader9.execute = arm9[1];
+	params.loader9.destination = arm9[2];
+	params.loader9.size = arm9[3];
+	params.loaderUnencrypted = r4dsl;
+	params.loader7.source = source7;
+	params.loader7.execute = arm7[1];
+	params.loader7.destination = arm7[2];
+	params.loader7.size = arm7[3];
 }
 
 // Returns if the card can be used. Remembers its header, in case the bootloader cant read it again
@@ -213,7 +262,10 @@ int main(void) {
 			u32 chipID = 0;
 			// boot without the cart if it cant be read
 			checkCard(cardHeader, &chipID);
-			if (useCard(cardHeader, chipID)) params.hasCart = 0x00000001;
+			if (useCard(cardHeader, chipID)) {
+				params.hasCart = 0x00000001;
+				loadLoader(cardHeader);
+			}
 			consoleClear();
 		}
 	}

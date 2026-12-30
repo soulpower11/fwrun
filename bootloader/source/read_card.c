@@ -39,6 +39,8 @@ static bool normalChip = false;	// As defined by GBAtek, normal chip secure area
 static u32 portFlags = 0;
 static u32 headerData[CARD_NDS_HEADER_SIZE/sizeof(u32)] = {0};
 static u32 secureArea[(CARD_KEY1_MAX - CARD_SECURE_AREA_OFFSET)/sizeof(u32)];
+static bool secureLoaded = false;	// secureArea is already filled, so leave it as it is
+static bool skipDelay = false;		// some flashcarts were only made to work without the secure area delay
 static u32 secureEnd = CARD_DATA_OFFSET;	// normally only the secure area is read in KEY1 mode, see cardInit
 
 static const u8 cardSeedBytes[] = {0xE8, 0x4D, 0x5A, 0xB1, 0x17, 0x8F, 0x99, 0xD5};
@@ -124,6 +126,7 @@ static void createEncryptedCommand (u8 command, u8* cmdData, u32 block)
 }
 
 static void cardDelay (u16 readTimeout) {
+	if (skipDelay) return;
 	/* Using a while loop to check the timeout,
 	   so we have to wait until one before overflow.
 	   This also requires an extra 1 for the timer data.
@@ -238,6 +241,7 @@ static bool idIsStable (u32 id) {
 // From KEY1 mode to main data mode, the same way as the arm7 bios does when a DS is turned on.
 // https://problemkaputt.de/gbatek.htm#dscartridgeprotocol
 static bool unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
+	static u32 again[0x1000/sizeof(u32)];
 	u8 cmdData[8] __attribute__ ((aligned));
 
 	// Port 40001A4h setting for KEY1 commands (usually 001808F8h). The bios enforces a minimum for both gaps
@@ -281,14 +285,13 @@ static bool unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 	if (hasSecureArea) {
 		for (u32 block = arm9Src >> 12; block < (secureEnd >> 12); block++) {
 			key1Command (CARD_CMD_SECURE_READ, block, secureFlags,
-				secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32), 0x1000, readTimeout);
+				secureLoaded ? again : secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32), 0x1000, readTimeout);
 		}
 	}
 
 	// Read the start of the arm7 binary again, to see if this works beyond the secure area
 	bool valid = true;
-	if (slow) {
-		static u32 again[0x1000/sizeof(u32)];
+	if (slow && !secureLoaded) {
 		u32 block = ndsHeader->arm7romOffset >> 12;
 		key1Command (CARD_CMD_SECURE_READ, block, secureFlags, again, 0x1000, readTimeout);
 		const u32* first = secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32);
@@ -303,7 +306,7 @@ static bool unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 	// Alllliii jjjkkkkk - Enter Main Data Mode
 	key1Command (CARD_CMD_DATA_MODE, 0, key1Flags, NULL, 0, readTimeout);
 
-	if (hasSecureArea) {
+	if (hasSecureArea && !secureLoaded) {
 		u32* start = secureArea + ((arm9Src & ~0xFFF) - CARD_SECURE_AREA_OFFSET)/sizeof(u32);
 		decryptSecureArea (((GameCode*)ndsHeader->gameCode)->key, start, 0);
 
@@ -312,6 +315,82 @@ static bool unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 		for (int i = 0; i < (hasTag ? 2 : 0x200); i++) start[i] = 0xe7ffdeff;
 	}
 	return valid;
+}
+
+// Go to main data mode with the header that was read. Returns if the card answers there
+static bool openCard (tNDSHeaderExt* ndsHeader, u32* chipID) {
+	toncset(ndsHeader, 0, sizeof(*ndsHeader));
+	tonccpy(ndsHeader, headerData, CARD_NDS_HEADER_SIZE);
+
+	normalChip = ((*chipID) & 0x80000000) != 0;		// ROM chip ID MSB
+
+	// Port 40001A4h setting for normal reads (command B7). These are always KEY2 encrypted, and the firmware turns the
+	// flags for it on as well, as they can be missing in the header
+	portFlags = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR)) | CARD_SEC_CMD | CARD_SEC_EN | CARD_SEC_DAT;
+
+	unlockCard(ndsHeader, false);
+
+	// B8 - 3rd Get ROM Chip ID. The firmware keeps comparing this with the stored id to see if the card was removed, so
+	// store this one. Flashcarts dont always return the same id as for the first command
+	*chipID = readMainID();
+	return idIsStable(*chipID);
+}
+
+// Wait until an R4 has started. Returns false if it doesnt answer, or never gets ready.
+// This is the command that its own program waits with, without encryption
+static bool waitR4 (u32 port, u32 chipID) {
+	u32 last = 0;
+	for (int frames = 0, silent = 0; frames < 480 && silent < 60; frames++, silent++) {
+		u32 data = 0xFFFFFFFF;
+		cardParamCommand (0xB0, 0, port | CARD_ACTIVATE | CARD_nRESET | CARD_BLK_SIZE(7), &data, 1);
+		if (data == last && (data & 7) == 4) return true;
+		if (data != 0 && data != 0xFFFFFFFF && data != chipID) silent = 0;
+		last = data;
+		waitFrames(1);
+	}
+	return false;
+}
+
+// On a DSi, the R4 of r4-dsl.net stops with the first encrypted command in main data mode, and doesnt answer to normal
+// reads without encryption. Its own program uses other commands, without encryption.
+// It does give out everything in KEY1 mode, not only the secure area. So start it again and load it there
+static bool openCardUnencrypted (tNDSHeaderExt* ndsHeader, u32* chipID) {
+	u32 arm9End = ndsHeader->arm9romOffset + ndsHeader->arm9binarySize;
+	u32 arm7End = ndsHeader->arm7romOffset + ndsHeader->arm7binarySize;
+	if (ndsHeader->arm9romOffset < CARD_SECURE_AREA_OFFSET || ndsHeader->arm9romOffset >= CARD_DATA_OFFSET
+		|| ndsHeader->arm7romOffset < ndsHeader->arm9romOffset || arm9End > CARD_KEY1_MAX || arm7End > CARD_KEY1_MAX) return false;
+	secureEnd = ((arm9End > arm7End ? arm9End : arm7End) + 0xFFF) & ~0xFFF;
+	if (secureEnd < CARD_DATA_OFFSET) secureEnd = CARD_DATA_OFFSET;
+
+	cardUnencrypted = true;
+	ndsHeader->cardControl13 = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR | CARD_SEC_CMD | CARD_SEC_DAT)) | CARD_CLK_SLOW;
+	for (int i = 0; i < 4 && !secureLoaded; i++) {
+		powerCycleSlot(30);
+		secureLoaded = readHeader(chipID, 30, CARD_BLK_SIZE(5)) && unlockCard(ndsHeader, true);
+	}
+	if (!secureLoaded) return false;
+
+	// Reading that much is not what a DS does. Start it once more with only the secure area, so its program can use it
+	u32 loadedEnd = secureEnd;
+	secureEnd = CARD_DATA_OFFSET;
+	bool ready = false;
+	for (int i = 0; i < 4 && !ready; i++) {
+		powerCycleSlot(30);
+		if (!readHeader(chipID, 30, CARD_BLK_SIZE(5))) continue;
+		unlockCard(ndsHeader, true);
+		waitFrames(30);
+		ready = waitR4(ndsHeader->cardControl13, *chipID);
+	}
+	secureEnd = loadedEnd;
+	return ready;
+}
+
+// Wait until there is a card in the slot, or none, for half a second. (DSi only)
+static void waitCard (bool inserted) {
+	for (int frames = 0; frames < 30; frames++) {
+		waitFrames(1);
+		if (inserted == ((REG_SCFG_MC & 1) != 0)) frames = -1;	// bit 0: no card
+	}
 }
 
 // Start the card the same way as the arm7 bios does when a DS is turned on
@@ -330,46 +409,34 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 	// The card responds, but wont give its header a second time
 	if (!valid && knownChipID == *chipID && headerValid(knownHeader)) tonccpy(headerData, knownHeader, CARD_NDS_HEADER_SIZE);
 
-	toncset(ndsHeader, 0, sizeof(*ndsHeader));
-	tonccpy(ndsHeader, headerData, CARD_NDS_HEADER_SIZE);
-
 	// Check header CRC
 	if (!headerValid(headerData)) {
 		return ERR_HEAD_CRC;
 	}
 
-	normalChip = ((*chipID) & 0x80000000) != 0;		// ROM chip ID MSB
+	if (openCard(ndsHeader, chipID) || !canPowerCycle) return ERR_NONE;
+	if (openCardUnencrypted(ndsHeader, chipID)) return ERR_NONE;
+	cardUnencrypted = secureLoaded = false;
+	secureEnd = CARD_DATA_OFFSET;
 
-	// Port 40001A4h setting for normal reads (command B7). These are always KEY2 encrypted, and the firmware turns the
-	// flags for it on as well, as they can be missing in the header
-	portFlags = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR)) | CARD_SEC_CMD | CARD_SEC_EN | CARD_SEC_DAT;
+	// Try it again after a longer time without power
+	powerCycleSlot(120);
+	if (readHeader(chipID, 60, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
 
-	unlockCard(ndsHeader, false);
-
-	// B8 - 3rd Get ROM Chip ID. The firmware keeps comparing this with the stored id to see if the card was removed, so
-	// store this one. Flashcarts dont always return the same id as for the first command
-	*chipID = readMainID();
-
-	if (!canPowerCycle || idIsStable(*chipID)) return ERR_NONE;
-
-	// On a DSi, the R4 of r4-dsl.net stops with the first encrypted command in main data mode, and doesnt answer to normal
-	// reads without encryption. Its own program uses other commands, without encryption.
-	// It does give out everything in KEY1 mode, not only the secure area. So start it again and load it there
-	u32 arm9End = ndsHeader->arm9romOffset + ndsHeader->arm9binarySize;
-	u32 arm7End = ndsHeader->arm7romOffset + ndsHeader->arm7binarySize;
-	if (ndsHeader->arm9romOffset < CARD_SECURE_AREA_OFFSET || ndsHeader->arm9romOffset >= CARD_DATA_OFFSET
-		|| ndsHeader->arm7romOffset < ndsHeader->arm9romOffset || arm9End > CARD_KEY1_MAX || arm7End > CARD_KEY1_MAX) return ERR_LOAD_OTHR;
-	secureEnd = ((arm9End > arm7End ? arm9End : arm7End) + 0xFFF) & ~0xFFF;
-	if (secureEnd < CARD_DATA_OFFSET) secureEnd = CARD_DATA_OFFSET;
-
-	cardUnencrypted = true;
-	ndsHeader->cardControl13 = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR | CARD_SEC_CMD | CARD_SEC_DAT)) | CARD_CLK_SLOW;
-	for (int i = 0; i < 4; i++) {
-		powerCycleSlot(30);
-		if (readHeader(chipID, 30, CARD_BLK_SIZE(5)) && unlockCard(ndsHeader, true)) {
-			waitFrames(30);
-			return ERR_NONE;
+	// Some flashcarts only work after they were taken out
+	for (int count = 0; count < 3; count++) {
+		arm9_errorCode = ERR_STS_REINSERT;
+		waitCard(false);
+		waitCard(true);
+		for (int i = 0; i < 4; i++) {
+			skipDelay = i & 1;
+			powerCycleSlot(i ? 30 : 0);
+			if (readHeader(chipID, 15 + i * 15, CARD_BLK_SIZE(5)) && openCard(ndsHeader, chipID)) return ERR_NONE;
 		}
+		skipDelay = false;
+		if (openCardUnencrypted(ndsHeader, chipID)) return ERR_NONE;
+		cardUnencrypted = secureLoaded = false;
+		secureEnd = CARD_DATA_OFFSET;
 	}
 	return ERR_LOAD_OTHR;
 }

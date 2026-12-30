@@ -56,6 +56,15 @@ fwrun works without fwrun.ini. to change something, copy the [fwrun.ini](fwrun.i
 - `skip_health_safety`: `1` goes to the menu without the health and safety page. this only changes the firmware in memory
 
 
+## flashcarts that need a loader
+some flashcarts have no program that works on a dsi, so they stay white when they are started from the menu. for those, fwrun can start a loader from the sd card instead. put it in a folder called `cards` in the fwrun folder, with the game code of the card as its name:
+
+- r4-dsl.net: `cards/R4DS_DSL.nds`, the file from ntr launcher with the same name
+- r4i sdhc v2.10t and v2.0: `cards/ALXE.nds`, which is `v2.10T.nds`
+
+a real game with the same game code would start the loader too. if fwrun asks for it, take the card out and put it back in
+
+
 ## special thanks
 
 - chishm (fwunpack (used to parse the firmware header and unpack firmware.bin))

@@ -406,6 +406,21 @@ static void patchUnencryptedPort (u32* code, u32 size, u32 port) {
 	}
 }
 
+// The loader is for the card that was in the slot at the start, it may be another one now
+static bool loaderMismatch (void) {
+	return *(u32*)ndsHeader->gameCode != bootParams.cardHeader[0xC/sizeof(u32)];
+}
+
+// Make the header the one of the loader from the SD card
+static void startLoader (void) {
+	ndsHeader->arm9executeAddress = (void*)bootParams.loader9.execute;
+	ndsHeader->arm9destination = (void*)bootParams.loader9.destination;
+	ndsHeader->arm9binarySize = bootParams.loader9.size;
+	ndsHeader->arm7executeAddress = (void*)bootParams.loader7.execute;
+	ndsHeader->arm7destination = (void*)bootParams.loader7.destination;
+	ndsHeader->arm7binarySize = bootParams.loader7.size;
+}
+
 u32 arm7_loadBinary (void) {
 	u32 errorCode;
 	
@@ -420,15 +435,28 @@ u32 arm7_loadBinary (void) {
 	ndsHeader = (tNDSHeader*)NDS_HEADER;
 	*ndsHeader = *(tNDSHeader*)&cardHeader;
 
+	const bool useLoader = bootParams.loader9.source && !loaderMismatch()
+		&& (cardUnencrypted || !bootParams.loaderUnencrypted);
+	if (useLoader) startLoader();
+	if (cardUnencrypted) ndsHeader->bannerOffset = 0;	// the firmware would ask the card for it, which has no answer
+	if (useLoader || cardUnencrypted) ndsHeader->headerCRC16 = swiCRC16(0xFFFF, ndsHeader, 0x15E);
+
 	// Games expect unused memory to be zero. The firmware would normally do this right before loading the cart, but
 	// that is patched out (see fwpatch.c) because it would erase what we load here.
-	for (vu32* p = (vu32*)CART_RAM_START; p < (vu32*)CART_RAM_END; p++) *p = 0;
+	for (vu32* p = (vu32*)CART_RAM_START; p < (vu32*)CART_RAM_END; p++) {
+		if (useLoader && p == (vu32*)LOADER_START) p = (vu32*)LOADER_END;
+		*p = 0;
+	}
 
 	u32 arm9Dest = (u32)ndsHeader->arm9destination;
 	u32 arm9Size = limitSize(arm9Dest, ndsHeader->arm9binarySize, CART_RAM_START, CART_ARM9_END);
 	// The bios skips arm9 binaries before the secure area. Some flashcarts only use the arm7 binary
-	if (ndsHeader->arm9romOffset < CARD_SECURE_AREA_OFFSET) arm9Size = 0;
-	cardRead(ndsHeader->arm9romOffset, (u32*)arm9Dest, arm9Size);
+	if (useLoader) {
+		tonccpy((void*)arm9Dest, (void*)bootParams.loader9.source, arm9Size);
+	} else {
+		if (ndsHeader->arm9romOffset < CARD_SECURE_AREA_OFFSET) arm9Size = 0;
+		cardRead(ndsHeader->arm9romOffset, (u32*)arm9Dest, arm9Size);
+	}
 
 	// The header must keep the real arm7 address. The firmware reads it on startup, points the header at the staging
 	// area by itself, and moves the binary to the real address when the game is started.
@@ -440,9 +468,14 @@ u32 arm7_loadBinary (void) {
 	} else {
 		arm7Size = limitSize(arm7Dest, arm7Size, CART_RAM_START, CART_RAM_END);
 	}
-	cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
+	if (useLoader) {
+		tonccpy((void*)arm7Dest, (void*)bootParams.loader7.source, arm7Size);
+		for (vu32* p = (vu32*)LOADER_START; p < (vu32*)LOADER_END; p++) *p = 0;
+	} else {
+		cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
+	}
 
-	if (cardUnencrypted) {
+	if (cardUnencrypted && !useLoader) {
 		patchUnencryptedPort((u32*)arm9Dest, arm9Size, cardHeader.cardControl13);
 		patchUnencryptedPort((u32*)arm7Dest, arm7Size, cardHeader.cardControl13);
 	}
