@@ -126,6 +126,9 @@ typedef struct sNDSHeaderExt {
 // knownHeader and knownChipID are from an earlier successful read. canPowerCycle is if SCFG_MC can be used (DSi)
 int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32 knownChipID, bool canPowerCycle);
 
+// The card only works without KEY2 encryption, so the firmware must not use it either
+extern bool cardUnencrypted;
+
 void cardRead (u32 src, u32* dest, size_t size);
 
 #endif // READ_CARD_H

@@ -34,6 +34,7 @@ typedef union
 	u32 key;
 } GameCode;
 
+bool cardUnencrypted = false;
 static bool normalChip = false;	// As defined by GBAtek, normal chip secure area is accessed in blocks of 0x200, other chip in blocks of 0x1000
 static u32 portFlags = 0;
 static u32 headerData[CARD_NDS_HEADER_SIZE/sizeof(u32)] = {0};
@@ -185,13 +186,13 @@ static void releaseReset (void) {
 
 // Turn the card slot off and on. This also puts the card in reset. (DSi only)
 // https://problemkaputt.de/gbatek.htm#dsicontrolregistersscfg
-static void powerCycleSlot (void) {
+static void powerCycleSlot (int offFrames) {
 	while ((REG_SCFG_MC & 0x0C) == 0x0C);
 	if ((REG_SCFG_MC & 0x0C) == 0x08) {
 		REG_SCFG_MC = (REG_SCFG_MC & ~0x0C) | 0x0C;	// request power off
 		for (int i = 0; i < 30 && (REG_SCFG_MC & 0x0C); i++) waitFrames(1);
 	}
-	waitFrames(10);
+	waitFrames(offFrames);
 	REG_SCFG_MC = (REG_SCFG_MC & ~0x0C) | 0x04;		// on, in reset
 	waitFrames(2);
 	REG_SCFG_MC = (REG_SCFG_MC & ~0x0C) | 0x08;		// on
@@ -224,41 +225,27 @@ static u32 readMainID (void) {
 	return id;
 }
 
-// Start the card the same way as the arm7 bios does when a DS is turned on.
+// Read the start of the arm7 binary twice. If the card stopped, the encryption makes something else of it each time
+static bool readsAreEqual (const tNDSHeaderExt* ndsHeader, bool* isBlank) {
+	static u32 data[2][CARD_DATA_BLOCK_SIZE/sizeof(u32)];
+	bool equal = true;
+
+	*isBlank = true;
+	for (int i = 0; i < 2; i++) cardRead(ndsHeader->arm7romOffset, data[i], CARD_DATA_BLOCK_SIZE);
+	for (u32 i = 0; i < CARD_DATA_BLOCK_SIZE/sizeof(u32); i++) {
+		if (data[0][i] != data[1][i]) equal = false;
+		if (data[0][i] != data[0][0]) *isBlank = false;
+	}
+	return equal;
+}
+
+// From KEY1 mode to main data mode, the same way as the arm7 bios does when a DS is turned on.
 // https://problemkaputt.de/gbatek.htm#dscartridgeprotocol
-int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32 knownChipID, bool canPowerCycle)
-{
+static void unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 	u8 cmdData[8] __attribute__ ((aligned));
 
-	// The card is held in reset since the arm9 handed it over, as our ROMCTRL is still 0.
-	// Release it, and give it time to start before talking to it. Flashcarts can be slow.
-	bool valid = readHeader(chipID, 8, CARD_BLK_SIZE(5));
-
-	// Some flashcarts dont start over from only a reset
-	for (int i = 1; !valid && canPowerCycle && i < 3; i++) {
-		powerCycleSlot();
-		valid = readHeader(chipID, i * 30, i == 1 ? CARD_BLK_SIZE(5) : CARD_BLK_SIZE(1));
-	}
-
-	// The card responds, but wont give its header a second time
-	if (!valid && knownChipID == *chipID && headerValid(knownHeader)) tonccpy(headerData, knownHeader, CARD_NDS_HEADER_SIZE);
-
-	toncset(ndsHeader, 0, sizeof(*ndsHeader));
-	tonccpy(ndsHeader, headerData, CARD_NDS_HEADER_SIZE);
-
-	// Check header CRC
-	if (!headerValid(headerData)) {
-		return ERR_HEAD_CRC;
-	}
-
-	normalChip = ((*chipID) & 0x80000000) != 0;		// ROM chip ID MSB
-
-	// Port 40001A4h setting for normal reads (command B7). These are always KEY2 encrypted, and the firmware turns the
-	// flags for it on as well, as they can be missing in the header
-	portFlags = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR)) | CARD_SEC_CMD | CARD_SEC_EN | CARD_SEC_DAT;
-
 	// Port 40001A4h setting for KEY1 commands (usually 001808F8h). The bios enforces a minimum for both gaps
-	u32 clock = (ndsHeader->cardControl13 | ndsHeader->cardControlBF) & CARD_CLK_SLOW;
+	u32 clock = slow ? CARD_CLK_SLOW : (ndsHeader->cardControl13 | ndsHeader->cardControlBF) & CARD_CLK_SLOW;
 	u32 gap1 = ndsHeader->cardControlBF & 0x1FFF;
 	u32 gap2 = (ndsHeader->cardControlBF >> 16) & 0x3F;
 	if (gap1 < 0x8F8) gap1 = 0x8F8;
@@ -266,13 +253,14 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 	u32 key1Flags = CARD_ACTIVATE | CARD_nRESET | clock | CARD_DELAY1(gap1 + gap2);
 	if (!normalChip) key1Flags |= CARD_SEC_LARGE;
 	u32 secureFlags = CARD_ACTIVATE | CARD_nRESET | CARD_SEC_EN | CARD_SEC_DAT
-		| (ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
+		| (slow ? CARD_CLK_SLOW : ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
 	u16 readTimeout = ndsHeader->readTimeout;
 
 	// 3Ciiijjj xkkkkkxx - Activate KEY1 Encryption Mode
 	init_keycode (((GameCode*)ndsHeader->gameCode)->key, 2, 8, 0);
 	initKey1Encryption (cmdData, 0);
-	cardPolledTransfer(CARD_ACTIVATE | CARD_nRESET | (ndsHeader->cardControl13 & CARD_CLK_SLOW), NULL, 0, cmdData);
+	cardPolledTransfer(CARD_ACTIVATE | CARD_nRESET | (slow ? CARD_CLK_SLOW | CARD_DELAY1(0x1FFF) | CARD_DELAY2(0x3F)
+		: ndsHeader->cardControl13 & CARD_CLK_SLOW), NULL, 0, cmdData);
 
 	// 4llllmmm nnnkkkkk - Activate KEY2 Encryption Mode
 	key1Command (CARD_CMD_ACTIVATE_SEC, 0, key1Flags, NULL, 0, readTimeout);
@@ -304,10 +292,6 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 	// Alllliii jjjkkkkk - Enter Main Data Mode
 	key1Command (CARD_CMD_DATA_MODE, 0, key1Flags, NULL, 0, readTimeout);
 
-	// B8 - 3rd Get ROM Chip ID. The firmware keeps comparing this with the stored id to see if the card was removed, so
-	// store this one. Flashcarts dont always return the same id as for the first command
-	*chipID = readMainID();
-
 	if (hasSecureArea) {
 		u32* start = secureArea + ((arm9Src & ~0xFFF) - CARD_SECURE_AREA_OFFSET)/sizeof(u32);
 		decryptSecureArea (((GameCode*)ndsHeader->gameCode)->key, start, 0);
@@ -316,8 +300,62 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 		bool hasTag = (start[0] == 0x72636e65 /*'encr'*/ && start[1] == 0x6a624f79 /*'yObj'*/);
 		for (int i = 0; i < (hasTag ? 2 : 0x200); i++) start[i] = 0xe7ffdeff;
 	}
+}
 
-	return ERR_NONE;
+int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32 knownChipID, bool canPowerCycle)
+{
+	// The card is held in reset since the arm9 handed it over, as our ROMCTRL is still 0.
+	// Release it, and give it time to start before talking to it. Flashcarts can be slow.
+	bool valid = readHeader(chipID, 8, CARD_BLK_SIZE(5));
+
+	// Some flashcarts dont start over from only a reset
+	for (int i = 1; !valid && canPowerCycle && i < 3; i++) {
+		powerCycleSlot(10);
+		valid = readHeader(chipID, i * 30, i == 1 ? CARD_BLK_SIZE(5) : CARD_BLK_SIZE(1));
+	}
+
+	// The card responds, but wont give its header a second time
+	if (!valid && knownChipID == *chipID && headerValid(knownHeader)) tonccpy(headerData, knownHeader, CARD_NDS_HEADER_SIZE);
+
+	toncset(ndsHeader, 0, sizeof(*ndsHeader));
+	tonccpy(ndsHeader, headerData, CARD_NDS_HEADER_SIZE);
+
+	// Check header CRC
+	if (!headerValid(headerData)) {
+		return ERR_HEAD_CRC;
+	}
+
+	normalChip = ((*chipID) & 0x80000000) != 0;		// ROM chip ID MSB
+
+	// Port 40001A4h setting for normal reads (command B7). These are always KEY2 encrypted, and the firmware turns the
+	// flags for it on as well, as they can be missing in the header
+	portFlags = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR)) | CARD_SEC_CMD | CARD_SEC_EN | CARD_SEC_DAT;
+
+	unlockCard(ndsHeader, false);
+
+	// B8 - 3rd Get ROM Chip ID. The firmware keeps comparing this with the stored id to see if the card was removed, so
+	// store this one. Flashcarts dont always return the same id as for the first command
+	*chipID = readMainID();
+
+	bool isBlank;
+	if (!canPowerCycle || readsAreEqual(ndsHeader, &isBlank)) return ERR_NONE;
+
+	// On a DSi, the R4 of r4-dsl.net stops with the first encrypted command in main data mode. It works if it is started
+	// again, unlocked slowly, and then only used without encryption, as its own program does
+	cardUnencrypted = true;
+	ndsHeader->cardControl13 = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR | CARD_SEC_CMD | CARD_SEC_DAT)) | CARD_CLK_SLOW;
+	portFlags = ndsHeader->cardControl13;
+	for (int i = 0; i < 4; i++) {
+		powerCycleSlot(30);
+		if (!readHeader(chipID, 30, CARD_BLK_SIZE(5))) continue;
+		unlockCard(ndsHeader, true);
+		waitFrames(30);
+		if (readsAreEqual(ndsHeader, &isBlank) && !isBlank) {
+			*chipID = readMainID();
+			return ERR_NONE;
+		}
+	}
+	return ERR_LOAD_OTHR;
 }
 
 void cardRead (u32 src, u32* dest, size_t size)
@@ -343,4 +381,3 @@ void cardRead (u32 src, u32* dest, size_t size)
 		size -= readSize;
 	}
 }
-

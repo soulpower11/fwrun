@@ -35,6 +35,7 @@
 #include <nds/timers.h>
 #include <nds/dma.h>
 #include <nds/arm7/audio.h>
+#include <nds/card.h>
 #include <nds/arm7/codec.h>
 #include <nds/memory.h>
 #include <nds/ipc.h>
@@ -367,6 +368,32 @@ static u32 limitSize (u32 dest, u32 size, u32 start, u32 end) {
 	return (size > end - dest) ? end - dest : size;
 }
 
+// The firmware turns the encryption on in the header, and asks the card for its id all the time to see if it was removed.
+// Turn both off, for cards which stop with an encrypted command. Returns if both were found
+static bool patchUnencryptedCard (void) {
+	u16* code = (u16*)bootParams.boot9.ramaddr;
+	bool flags = false, poll = false;
+
+	for (u32 i = 1; i + 5 <= bootParams.boot9.size/sizeof(u16); i++) {
+		// ldr r2, =0x027FFE60; ldr r1, [r2]; ldr r0, =0x406000; orr r1, r0; str r1, [r2]
+		if ((code[i-1] >> 8) == 0x4A && code[i] == 0x6811 && (code[i+1] >> 8) == 0x48 && code[i+2] == 0x4301 && code[i+3] == 0x6011) {
+			// ldr takes the value from after the code
+			const u32* address = (u32*)(((u32)&code[i-1] + 4) & ~3) + (code[i-1] & 0xFF);
+			const u32* value = (u32*)(((u32)&code[i+1] + 4) & ~3) + (code[i+1] & 0xFF);
+			if (*address == NDS_HEADER + 0x60 && *value == (CARD_SEC_CMD | CARD_SEC_EN | CARD_SEC_DAT)) {
+				code[i+2] = 0x46C0;	// nop
+				flags = true;
+			}
+		}
+		// cmp r1, #0; beq ask; cmp r1, #1; beq compare; b end
+		if (code[i] == 0x2900 && code[i+1] == 0xD002 && code[i+2] == 0x2901 && code[i+3] == 0xD00B && code[i+4] == 0xE02B) {
+			code[i+1] = 0x46C0;	// never ask
+			poll = true;
+		}
+	}
+	return flags && poll;
+}
+
 u32 arm7_loadBinary (void) {
 	u32 errorCode;
 	
@@ -376,6 +403,7 @@ u32 arm7_loadBinary (void) {
 	errorCode = cardInit(&cardHeader, &chipID, bootParams.cardHeader, bootParams.cardChipID,
 		bootParams.isDsi && (REG_SCFG_EXT & BIT(31)));
 	if (errorCode)return errorCode;
+	if (cardUnencrypted && !patchUnencryptedCard())return ERR_FIRMNOTFOUND;
 
 	ndsHeader = (tNDSHeader*)NDS_HEADER;
 	*ndsHeader = *(tNDSHeader*)&cardHeader;
