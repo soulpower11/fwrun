@@ -482,7 +482,7 @@ u32 arm7_loadBinary (void) {
 		cardRead(ndsHeader->arm9romOffset, (u32*)arm9Dest, arm9Size);
 		cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
 		if (cardAlive(chipID)) break;
-		if (i == 12) return ERR_LOAD_OTHR;	// starting it with wrong data would only give a white screen
+		if (i == 30) return ERR_LOAD_OTHR;	// starting it with wrong data would only give a white screen
 		if (!cardReopen(&cardHeader, &chipID, i & 1)) break;
 	}
 	if (cardUnreliable && !cardUnencrypted) patchCardCheck(false);

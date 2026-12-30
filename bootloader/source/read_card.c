@@ -42,7 +42,6 @@ static u32 secureArea[(CARD_EARLY_MAX - CARD_SECURE_AREA_OFFSET)/sizeof(u32)];
 static bool skipDelay = false;		// some flashcarts were only made to work without the secure area delay
 static bool noGapClock = false;		// no clock pulses in the gaps of KEY1 commands, also for the older chip type
 static u32 secureEnd = CARD_DATA_OFFSET;	// secureArea has the card up to here. Normally only the secure area
-static bool fastSecure = false;	// read the secure area with the faster clock, even if the header has the slower one
 static bool keepSecure = false;	// secureArea is right, so dont change it any more
 static u32 readBuffer[0x2000/sizeof(u32)];
 static u32 firstBlock[CARD_DATA_BLOCK_SIZE/sizeof(u32)];	// was read to see if the card works, see openCard
@@ -270,7 +269,7 @@ static void unlockCard (const tNDSHeaderExt* ndsHeader) {
 	u32 key1Flags = CARD_ACTIVATE | CARD_nRESET | clock | CARD_DELAY1(gap1 + gap2);
 	if (!normalChip && !noGapClock) key1Flags |= CARD_SEC_LARGE;
 	u32 secureFlags = CARD_ACTIVATE | CARD_nRESET | CARD_SEC_EN | CARD_SEC_DAT
-		| (fastSecure ? 0 : ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
+		| (ndsHeader->cardControlBF & CARD_CLK_SLOW) | CARD_DELAY1(gap1) | CARD_DELAY2(gap2);
 	u16 readTimeout = ndsHeader->readTimeout;
 
 	// 3Ciiijjj xkkkkkxx - Activate KEY1 Encryption Mode
@@ -419,64 +418,85 @@ bool cardReopen (tNDSHeaderExt* ndsHeader, u32* chipID, bool slow) {
 	if (!canRestart) return false;
 	cardUnreliable = true;
 	slowRead = slow;
+	// These mostly stop at the same place if the encryption is the same, so use another one each time
+	if (!randomSeed) randomSeed = REG_VCOUNT + 1;
 	for (int i = 0; i < 4; i++) {
 		if (restartCard(ndsHeader, chipID)) return true;
 	}
 	return false;
 }
 
-// Some flashcarts have wrong bits in what they send, not always the same ones. Read the secure area until its checksum is
-// right, or take for each bit what most of the reads have. The bits that are wrong depend on the encryption and the clock,
-// so change these. Flashcarts can have a wrong checksum in the header, so it is also right if it is the same twice.
+// Some flashcarts have wrong bits in the secure area, not all of them in every read. In the R4i V2.0 these are always bits
+// that should be 0, so a bit is right if it was 0 once. For others, take what most of the reads have
+static void combineSecure (const u32* copies, int count, bool most) {
+	const u32 words = CARD_SECURE_AREA_SIZE/sizeof(u32);
+	for (u32 w = 0; w < words; w++) {
+		u32 value = 0;
+		for (u32 bit = 1; bit; bit <<= 1) {
+			int set = 0;
+			for (int k = 0; k < count; k++) if (copies[k * words + w] & bit) set++;
+			if (most ? set * 2 > count : set == count) value |= bit;
+		}
+		secureArea[w] = value;
+	}
+}
+
+// Bits that are wrong in every read of an R4i V2.0. Only changed if the checksum is right with it
+static bool fixWeakBits (const tNDSHeaderExt* ndsHeader) {
+	static const struct { u16 offset; u8 bit; } weak[] = { {0x1655, 0x10}, {0x3B60, 0x40}, {0x3B79, 0x80} };
+	u32 before[3];
+	for (int i = 0; i < 3; i++) {
+		u32* word = &secureArea[weak[i].offset/sizeof(u32)];
+		before[i] = *word;
+		*word &= ~((u32)weak[i].bit << ((weak[i].offset & 3) * 8));
+	}
+	if (secureValid(ndsHeader)) return true;
+	for (int i = 0; i < 3; i++) secureArea[weak[i].offset/sizeof(u32)] = before[i];
+	return false;
+}
+
+// Read the secure area until its checksum is right. Flashcarts can have a wrong checksum in the header, so it is also right
+// if it is the same twice, except for the ones that are known to have wrong bits
+static bool repairSecure (tNDSHeaderExt* ndsHeader, u32* chipID) {
+	u32* copies = (u32*)SECURE_COPIES;		// not used by anything until the card is loaded
+	const u32 words = CARD_SECURE_AREA_SIZE/sizeof(u32);
+	bool open = true;
+	int count = 0;
+
+	for (int i = 0; i < 8; i++) {
+		if (i) open = restartCard(ndsHeader, chipID);
+		if (!open) continue;
+		if (secureValid(ndsHeader)) {
+			if (i) cardUnreliable = true;
+			return true;
+		}
+		for (int k = 0; k < count && !noGapClock; k++) {
+			bool same = true;
+			for (u32 w = 0; w < words && same; w++) same = copies[k * words + w] == secureArea[w];
+			if (same) return true;
+		}
+		tonccpy(copies + count * words, secureArea, CARD_SECURE_AREA_SIZE);
+		count++;
+		cardUnreliable = cardUnreliable || count > 2;
+		for (int most = 0; most < 2; most++) {
+			combineSecure(copies, count, most);
+			if (secureValid(ndsHeader) || (noGapClock && fixWeakBits(ndsHeader))) {
+				cardUnreliable = true;
+				return true;
+			}
+		}
+	}
+	combineSecure(copies, count, !noGapClock);
+	return open;
+}
+
 static int finishCard (tNDSHeaderExt* ndsHeader, u32* chipID, bool canPowerCycle) {
 	cardUnreliable = noGapClock;
 	canRestart = canPowerCycle;
 	u32 arm9Src = ndsHeader->arm9romOffset;
 	bool open = true;
 
-	if (arm9Src >= CARD_SECURE_AREA_OFFSET && arm9Src < CARD_DATA_OFFSET && canPowerCycle) {
-		bool valid = secureValid(ndsHeader);
-		int count = 0;
-		for (int i = 0; !valid && i < 8; i++) {
-			// Not used by anything until the card is loaded
-			u32* copies = (u32*)SECURE_COPIES;
-			const u32 words = CARD_SECURE_AREA_SIZE/sizeof(u32);
-			if (open) {
-				bool same = false;
-				for (int k = 0; k < count && !same; k++) {
-					same = true;
-					for (u32 w = 0; w < words && same; w++) same = copies[k * words + w] == secureArea[w];
-				}
-				if (same) break;
-				tonccpy(copies + count * words, secureArea, CARD_SECURE_AREA_SIZE);
-				count++;
-				if (count > 2) {
-					for (u32 w = 0; w < words; w++) {
-						u32 most = 0;
-						for (u32 bit = 1; bit; bit <<= 1) {
-							int set = 0;
-							for (int k = 0; k < count; k++) if (copies[k * words + w] & bit) set++;
-							if (set * 2 > count) most |= bit;
-						}
-						secureArea[w] = most;
-					}
-					if (secureValid(ndsHeader)) { cardUnreliable = true; break; }
-				}
-			}
-			if (i == 7) {
-				if (!open) tonccpy(secureArea, copies, CARD_SECURE_AREA_SIZE);
-				cardUnreliable = true;
-				break;
-			}
-			randomSeed = (i & 1) ? 0 : (REG_VCOUNT << 8 | i) + 1;
-			fastSecure = i & 2;
-			open = restartCard(ndsHeader, chipID);
-			valid = open && secureValid(ndsHeader);
-			if (valid) cardUnreliable = true;
-		}
-	}
-	randomSeed = 0;
-	fastSecure = false;
+	if (canPowerCycle && arm9Src >= CARD_SECURE_AREA_OFFSET && arm9Src < CARD_DATA_OFFSET) open = repairSecure(ndsHeader, chipID);
 	finishSecureArea(ndsHeader);
 	keepSecure = true;
 	for (int i = 0; !open && i < 4; i++) open = restartCard(ndsHeader, chipID);
