@@ -476,8 +476,8 @@ u32 arm7_loadBinary (void) {
 		arm7Size = limitSize(arm7Dest, arm7Size, CART_RAM_START, CART_RAM_END);
 	}
 
-	const bool reinsert = cardNeedsReinsert();
-	if (reinsert && !cardReinsert(&cardHeader, &chipID)) return ERR_LOAD_OTHR;
+	const bool reinsert = cardCanReinsert();
+	if (reinsert) arm9_errorCode = ERR_STS_RELOAD;	// this can take some time
 
 	// If the card stops to answer, start it again and read everything again
 	for (int i = 1; ; i++) {
@@ -486,12 +486,11 @@ u32 arm7_loadBinary (void) {
 		cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
 		if (cardAlive(chipID)) break;
 		if (i == 12) return ERR_LOAD_OTHR;	// starting it with wrong data would only give a white screen
-		if (reinsert && i % 3 == 0) {
-			if (!cardReinsert(&cardHeader, &chipID)) return ERR_LOAD_OTHR;
-		} else if (!cardReopen(&cardHeader, &chipID, i & 1)) {
-			if (reinsert) return ERR_LOAD_OTHR;
-			break;
-		}
+		// Only ask to take it out if turning it off and on didnt help, after 4, 7 and 10 times
+		const bool ask = reinsert && i > 3 && i % 3 == 1;
+		if (!ask && cardReopen(&cardHeader, &chipID, i & 1)) continue;
+		if (!reinsert) break;
+		if (!cardReinsert(&cardHeader, &chipID)) return ERR_LOAD_OTHR;
 	}
 	if (cardUnreliable && !cardUnencrypted) patchCardCheck(false);
 

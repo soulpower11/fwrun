@@ -340,7 +340,7 @@ static bool openCard (tNDSHeaderExt* ndsHeader, u32* chipID) {
 	// this has to be the data that is needed first
 	firstBlockSrc = 0;
 	if (noGapClock) {
-		if (!readDelay) readDelay = READ_DELAY_SHORT;
+		if (!readDelay) readDelay = READ_DELAY_LONG;
 		waitFrames(60);
 		if (ndsHeader->bannerOffset >= CARD_DATA_OFFSET) {
 			cardRead(ndsHeader->bannerOffset, firstBlock, CARD_DATA_BLOCK_SIZE);
@@ -423,8 +423,8 @@ static void waitCard (bool inserted) {
 	}
 }
 
-// The R4i V2.0 mostly stops while it is loaded if its slot was only turned off, so it has to be taken out
-bool cardNeedsReinsert (void) {
+// The R4i V2.0 can stop while it is loaded. It may work after it was taken out if turning the slot off and on doesnt help
+bool cardCanReinsert (void) {
 	return canRestart && noGapClock;
 }
 
@@ -437,7 +437,7 @@ bool cardReinsert (tNDSHeaderExt* ndsHeader, u32* chipID) {
 	const u16 crc = ndsHeader->headerCRC16;
 	cardUnreliable = true;
 	slowRead = false;
-	changeReadDelay();
+	if (readDelay) readDelay = READ_DELAY_LONG;
 	for (int i = 0; i < 3; i++) {
 		arm9_errorCode = ERR_STS_REINSERT;
 		waitCard(false);
