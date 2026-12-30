@@ -27,6 +27,7 @@
 #define CARD_SECURE_AREA_OFFSET (0x4000)
 #define CARD_SECURE_AREA_SIZE (0x4000)
 #define CARD_DATA_OFFSET (0x8000)
+#define CARD_KEY1_MAX (0x10000)	// how far a card can be loaded in KEY1 mode
 #define CARD_DATA_BLOCK_SIZE (0x200)
 
 

@@ -38,7 +38,8 @@ bool cardUnencrypted = false;
 static bool normalChip = false;	// As defined by GBAtek, normal chip secure area is accessed in blocks of 0x200, other chip in blocks of 0x1000
 static u32 portFlags = 0;
 static u32 headerData[CARD_NDS_HEADER_SIZE/sizeof(u32)] = {0};
-static u32 secureArea[CARD_SECURE_AREA_SIZE/sizeof(u32)];
+static u32 secureArea[(CARD_KEY1_MAX - CARD_SECURE_AREA_OFFSET)/sizeof(u32)];
+static u32 secureEnd = CARD_DATA_OFFSET;	// normally only the secure area is read in KEY1 mode, see cardInit
 
 static const u8 cardSeedBytes[] = {0xE8, 0x4D, 0x5A, 0xB1, 0x17, 0x8F, 0x99, 0xD5};
 
@@ -225,23 +226,18 @@ static u32 readMainID (void) {
 	return id;
 }
 
-// Read the start of the arm7 binary twice. If the card stopped, the encryption makes something else of it each time
-static bool readsAreEqual (const tNDSHeaderExt* ndsHeader, bool* isBlank) {
-	static u32 data[2][CARD_DATA_BLOCK_SIZE/sizeof(u32)];
-	bool equal = true;
-
-	*isBlank = true;
-	for (int i = 0; i < 2; i++) cardRead(ndsHeader->arm7romOffset, data[i], CARD_DATA_BLOCK_SIZE);
-	for (u32 i = 0; i < CARD_DATA_BLOCK_SIZE/sizeof(u32); i++) {
-		if (data[0][i] != data[1][i]) equal = false;
-		if (data[0][i] != data[0][0]) *isBlank = false;
+// If the card stopped, the encryption makes something else of its silence each time. This asks for the id, as some
+// flashcarts dont give the same data a second time
+static bool idIsStable (u32 id) {
+	for (int i = 0; i < 4; i++) {
+		if (readMainID() != id) return false;
 	}
-	return equal;
+	return true;
 }
 
 // From KEY1 mode to main data mode, the same way as the arm7 bios does when a DS is turned on.
 // https://problemkaputt.de/gbatek.htm#dscartridgeprotocol
-static void unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
+static bool unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 	u8 cmdData[8] __attribute__ ((aligned));
 
 	// Port 40001A4h setting for KEY1 commands (usually 001808F8h). The bios enforces a minimum for both gaps
@@ -283,10 +279,25 @@ static void unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 	u32 arm9Src = ndsHeader->arm9romOffset;
 	bool hasSecureArea = (arm9Src >= CARD_SECURE_AREA_OFFSET) && (arm9Src < CARD_DATA_OFFSET);
 	if (hasSecureArea) {
-		for (u32 block = arm9Src >> 12; block < (CARD_DATA_OFFSET >> 12); block++) {
+		for (u32 block = arm9Src >> 12; block < (secureEnd >> 12); block++) {
 			key1Command (CARD_CMD_SECURE_READ, block, secureFlags,
 				secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32), 0x1000, readTimeout);
 		}
+	}
+
+	// Read the start of the arm7 binary again, to see if this works beyond the secure area
+	bool valid = true;
+	if (slow) {
+		static u32 again[0x1000/sizeof(u32)];
+		u32 block = ndsHeader->arm7romOffset >> 12;
+		key1Command (CARD_CMD_SECURE_READ, block, secureFlags, again, 0x1000, readTimeout);
+		const u32* first = secureArea + ((block << 12) - CARD_SECURE_AREA_OFFSET)/sizeof(u32);
+		bool blank = true;
+		for (u32 i = 0; i < 0x1000/sizeof(u32); i++) {
+			if (first[i] != again[i]) valid = false;
+			if (first[i] != first[0]) blank = false;
+		}
+		if (blank) valid = false;
 	}
 
 	// Alllliii jjjkkkkk - Enter Main Data Mode
@@ -300,8 +311,10 @@ static void unlockCard (const tNDSHeaderExt* ndsHeader, bool slow) {
 		bool hasTag = (start[0] == 0x72636e65 /*'encr'*/ && start[1] == 0x6a624f79 /*'yObj'*/);
 		for (int i = 0; i < (hasTag ? 2 : 0x200); i++) start[i] = 0xe7ffdeff;
 	}
+	return valid;
 }
 
+// Start the card the same way as the arm7 bios does when a DS is turned on
 int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32 knownChipID, bool canPowerCycle)
 {
 	// The card is held in reset since the arm9 handed it over, as our ROMCTRL is still 0.
@@ -337,21 +350,24 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 	// store this one. Flashcarts dont always return the same id as for the first command
 	*chipID = readMainID();
 
-	bool isBlank;
-	if (!canPowerCycle || readsAreEqual(ndsHeader, &isBlank)) return ERR_NONE;
+	if (!canPowerCycle || idIsStable(*chipID)) return ERR_NONE;
 
-	// On a DSi, the R4 of r4-dsl.net stops with the first encrypted command in main data mode. It works if it is started
-	// again, unlocked slowly, and then only used without encryption, as its own program does
+	// On a DSi, the R4 of r4-dsl.net stops with the first encrypted command in main data mode, and doesnt answer to normal
+	// reads without encryption. Its own program uses other commands, without encryption.
+	// It does give out everything in KEY1 mode, not only the secure area. So start it again and load it there
+	u32 arm9End = ndsHeader->arm9romOffset + ndsHeader->arm9binarySize;
+	u32 arm7End = ndsHeader->arm7romOffset + ndsHeader->arm7binarySize;
+	if (ndsHeader->arm9romOffset < CARD_SECURE_AREA_OFFSET || ndsHeader->arm9romOffset >= CARD_DATA_OFFSET
+		|| ndsHeader->arm7romOffset < ndsHeader->arm9romOffset || arm9End > CARD_KEY1_MAX || arm7End > CARD_KEY1_MAX) return ERR_LOAD_OTHR;
+	secureEnd = ((arm9End > arm7End ? arm9End : arm7End) + 0xFFF) & ~0xFFF;
+	if (secureEnd < CARD_DATA_OFFSET) secureEnd = CARD_DATA_OFFSET;
+
 	cardUnencrypted = true;
 	ndsHeader->cardControl13 = (ndsHeader->cardControl13 & ~(CARD_BLK_SIZE(7) | CARD_WR | CARD_SEC_CMD | CARD_SEC_DAT)) | CARD_CLK_SLOW;
-	portFlags = ndsHeader->cardControl13;
 	for (int i = 0; i < 4; i++) {
 		powerCycleSlot(30);
-		if (!readHeader(chipID, 30, CARD_BLK_SIZE(5))) continue;
-		unlockCard(ndsHeader, true);
-		waitFrames(30);
-		if (readsAreEqual(ndsHeader, &isBlank) && !isBlank) {
-			*chipID = readMainID();
+		if (readHeader(chipID, 30, CARD_BLK_SIZE(5)) && unlockCard(ndsHeader, true)) {
+			waitFrames(30);
 			return ERR_NONE;
 		}
 	}
@@ -362,9 +378,9 @@ void cardRead (u32 src, u32* dest, size_t size)
 {
 	size_t readSize;
 
-	if (src >= CARD_SECURE_AREA_OFFSET && src < CARD_DATA_OFFSET) {
+	if (src >= CARD_SECURE_AREA_OFFSET && src < secureEnd) {
 		// Read data from secure area
-		readSize = src + size < CARD_DATA_OFFSET ? size : CARD_DATA_OFFSET - src;
+		readSize = src + size < secureEnd ? size : secureEnd - src;
 		tonccpy (dest, (u8*)secureArea + src - CARD_SECURE_AREA_OFFSET, readSize);
 		src += readSize;
 		dest += readSize/sizeof(*dest);
@@ -381,3 +397,4 @@ void cardRead (u32 src, u32* dest, size_t size)
 		size -= readSize;
 	}
 }
+
