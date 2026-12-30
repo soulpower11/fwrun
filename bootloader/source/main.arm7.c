@@ -394,6 +394,18 @@ static bool patchUnencryptedCard (void) {
 	return flags && poll;
 }
 
+// The start program of such a card has the port setting for its commands with encryption, so it would stop the card too, and
+// wait for it forever. Give it the one without encryption, as the loader for this card in NTR Launcher has
+static void patchUnencryptedPort (u32* code, u32 size, u32 port) {
+	const u32 encrypted = (port & ~CARD_CLK_SLOW) | CARD_SEC_CMD | CARD_SEC_DAT;
+	for (u32 i = 0; i < size/sizeof(u32); i++) {
+		// A1586000 and A7586000, only the block size is different
+		if ((code[i] & ~CARD_BLK_SIZE(7)) == (CARD_ACTIVATE | CARD_nRESET | encrypted)) {
+			code[i] = CARD_ACTIVATE | CARD_nRESET | port | (code[i] & CARD_BLK_SIZE(7));
+		}
+	}
+}
+
 u32 arm7_loadBinary (void) {
 	u32 errorCode;
 	
@@ -429,6 +441,11 @@ u32 arm7_loadBinary (void) {
 		arm7Size = limitSize(arm7Dest, arm7Size, CART_RAM_START, CART_RAM_END);
 	}
 	cardRead(ndsHeader->arm7romOffset, (u32*)arm7Dest, arm7Size);
+
+	if (cardUnencrypted) {
+		patchUnencryptedPort((u32*)arm9Dest, arm9Size, cardHeader.cardControl13);
+		patchUnencryptedPort((u32*)arm7Dest, arm7Size, cardHeader.cardControl13);
+	}
 	
 	// Fix Pokemon games needing header data.
 	// copyLoop((u32*)NDS_HEADER_POKEMON, (u32*)NDS_HEADER, 0x170);
