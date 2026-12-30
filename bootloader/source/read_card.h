@@ -132,6 +132,8 @@ int cardInit (tNDSHeaderExt* ndsHeader, u32* chipID, const u32* knownHeader, u32
 extern bool cardUnencrypted;
 extern bool cardUnreliable;		// its data can have wrong bits
 bool cardAlive (u32 chipID);
+bool cardNeedsReinsert (void);
+bool cardReinsert (tNDSHeaderExt* ndsHeader, u32* chipID);
 bool cardReopen (tNDSHeaderExt* ndsHeader, u32* chipID, bool slow);
 
 void cardRead (u32 src, u32* dest, size_t size);

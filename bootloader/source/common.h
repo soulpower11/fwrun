@@ -41,7 +41,8 @@ enum ERROR_CODES {
 	ERR_HEAD_CRC = 0x16,
 	ERR_FIRMNOTFOUND = 0x17,
 	ERR_STS_STARTBIN = 0x21,
-	ERR_STS_REINSERT = 0x22		// always shown
+	ERR_STS_REINSERT = 0x22,	// always shown
+	ERR_STS_RELOAD = 0x23		// always shown
 };
 
 // Values fixed so they can be shared with ASM code

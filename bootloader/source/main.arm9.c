@@ -55,6 +55,7 @@ static char ERRTXT_STS_CLRMEM[] = "CLEAR MEMORY";
 static char ERRTXT_STS_LOAD_BIN[] = "LOAD CART";
 static char ERRTXT_STS_STARTBIN[] = "START BINARY";
 static char ERRTXT_STS_REINSERT[] = "TAKE OUT AND REINSERT";
+static char ERRTXT_STS_RELOAD[] = "LOADING CARD";
 static char ERRTXT_STS_START[] = "BOOTLOADER STARTUP";
 static char ERRTXT_LOAD_NORM[] = "LOAD NORMAL";
 static char ERRTXT_LOAD_OTHR[] = "LOAD OTHER";
@@ -112,6 +113,10 @@ static void arm9_errorOutput (u32 code) {
 		case (ERR_STS_REINSERT) : {
 			BG_PALETTE_SUB[defaultFontPalSlot] = 0x8000;
 			Print(ERRTXT_STS_REINSERT);
+		} break;
+		case (ERR_STS_RELOAD) : {
+			BG_PALETTE_SUB[defaultFontPalSlot] = 0x8000;
+			Print(ERRTXT_STS_RELOAD);
 		} break;
 		case (ERR_STS_START) : {
 			BG_PALETTE_SUB[defaultFontPalSlot] = 0x8360;
@@ -235,7 +240,7 @@ void arm9_main (void) {
 			while (ipcRecvState() == ARM7_CARDON);
 			ipcSendState(ARM9_READY);
 		} else if ((arm9_errorCode != ERR_NONE) && !isErrorCode(arm9_errorCode)
-			&& (consoleDebugMode || arm9_errorCode == ERR_STS_REINSERT)) {
+			&& (consoleDebugMode || arm9_errorCode == ERR_STS_REINSERT || arm9_errorCode == ERR_STS_RELOAD)) {
 			while(REG_VCOUNT!=191); // Add vblank delay. Arm7 can somtimes go through the status codes pretty quick.
 			while(REG_VCOUNT==191);
 			arm9_errorOutput (arm9_errorCode);

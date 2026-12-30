@@ -413,6 +413,35 @@ bool cardAlive (u32 chipID) {
 	return cardUnencrypted || idIsStable(chipID);
 }
 
+// Wait until there is a card in the slot, or none, for half a second. (DSi only)
+static void waitCard (bool inserted) {
+	for (int frames = 0; frames < 30; frames++) {
+		waitFrames(1);
+		if (inserted == ((REG_SCFG_MC & 1) != 0)) frames = -1;	// bit 0: no card
+	}
+}
+
+// The R4i V2.0 mostly stops while it is loaded if its slot was only turned off, so it has to be taken out
+bool cardNeedsReinsert (void) {
+	return canRestart && noGapClock;
+}
+
+bool cardReinsert (tNDSHeaderExt* ndsHeader, u32* chipID) {
+	const u16 crc = ndsHeader->headerCRC16;
+	cardUnreliable = true;
+	slowRead = false;
+	for (int i = 0; i < 3; i++) {
+		arm9_errorCode = ERR_STS_REINSERT;
+		waitCard(false);
+		waitCard(true);
+		arm9_errorCode = ERR_STS_RELOAD;
+		powerCycleSlot(0);
+		if (readHeader(chipID, 60, CARD_BLK_SIZE(5)) && ((const u16*)headerData)[0x15E/2] == crc
+			&& openCard(ndsHeader, chipID)) return true;
+	}
+	return false;
+}
+
 // Start the card again, to read it from the beginning
 bool cardReopen (tNDSHeaderExt* ndsHeader, u32* chipID, bool slow) {
 	if (!canRestart) return false;
@@ -501,14 +530,6 @@ static int finishCard (tNDSHeaderExt* ndsHeader, u32* chipID, bool canPowerCycle
 	keepSecure = true;
 	for (int i = 0; !open && i < 4; i++) open = restartCard(ndsHeader, chipID);
 	return open ? ERR_NONE : ERR_LOAD_OTHR;
-}
-
-// Wait until there is a card in the slot, or none, for half a second. (DSi only)
-static void waitCard (bool inserted) {
-	for (int frames = 0; frames < 30; frames++) {
-		waitFrames(1);
-		if (inserted == ((REG_SCFG_MC & 1) != 0)) frames = -1;	// bit 0: no card
-	}
 }
 
 // Start the card the same way as the arm7 bios does when a DS is turned on
