@@ -48,6 +48,7 @@ static u32 firstBlock[CARD_DATA_BLOCK_SIZE/sizeof(u32)];	// was read to see if t
 static u32 firstBlockSrc = 0;
 static bool canRestart = false;
 static bool slowRead = false;
+static u16 readDelay = 0;		// after each read, in units of 7.6 microseconds
 bool cardUnreliable = false;
 
 static const u8 cardSeedBytes[] = {0xE8, 0x4D, 0x5A, 0xB1, 0x17, 0x8F, 0x99, 0xD5};
@@ -339,6 +340,7 @@ static bool openCard (tNDSHeaderExt* ndsHeader, u32* chipID) {
 	// this has to be the data that is needed first
 	firstBlockSrc = 0;
 	if (noGapClock) {
+		if (!readDelay) readDelay = READ_DELAY_SHORT;
 		waitFrames(60);
 		if (ndsHeader->bannerOffset >= CARD_DATA_OFFSET) {
 			cardRead(ndsHeader->bannerOffset, firstBlock, CARD_DATA_BLOCK_SIZE);
@@ -426,10 +428,16 @@ bool cardNeedsReinsert (void) {
 	return canRestart && noGapClock;
 }
 
+// The R4i V2.0 stops after about 0x80000 bytes, with both clocks. So give it time between the reads, more at first
+static void changeReadDelay (void) {
+	if (readDelay) readDelay = (readDelay == READ_DELAY_SHORT) ? READ_DELAY_LONG : READ_DELAY_SHORT;
+}
+
 bool cardReinsert (tNDSHeaderExt* ndsHeader, u32* chipID) {
 	const u16 crc = ndsHeader->headerCRC16;
 	cardUnreliable = true;
 	slowRead = false;
+	changeReadDelay();
 	for (int i = 0; i < 3; i++) {
 		arm9_errorCode = ERR_STS_REINSERT;
 		waitCard(false);
@@ -447,6 +455,7 @@ bool cardReopen (tNDSHeaderExt* ndsHeader, u32* chipID, bool slow) {
 	if (!canRestart) return false;
 	cardUnreliable = true;
 	slowRead = slow;
+	changeReadDelay();
 	// These mostly stop at the same place if the encryption is the same, so use another one each time
 	if (!randomSeed) randomSeed = REG_VCOUNT + 1;
 	for (int i = 0; i < 4; i++) {
@@ -612,6 +621,7 @@ void cardRead (u32 src, u32* dest, size_t size)
 			cardParamCommand (CARD_CMD_DATA_READ, src,
 				portFlags | CARD_ACTIVATE | CARD_nRESET | CARD_BLK_SIZE(1),
 				dest, (readSize + 3)/sizeof(*dest));	// length is in words
+			if (readDelay) cardDelay(readDelay);
 		}
 		src += readSize;
 		dest += readSize/sizeof(*dest);

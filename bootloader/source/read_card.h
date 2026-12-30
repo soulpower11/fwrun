@@ -29,6 +29,8 @@
 #define CARD_DATA_OFFSET (0x8000)
 #define CARD_EARLY_MAX (0x10000)	// how far a card can be loaded before the memory is ready for it
 #define CARD_DATA_BLOCK_SIZE (0x200)
+#define READ_DELAY_SHORT (131)	// 1 ms
+#define READ_DELAY_LONG (655)	// 5 ms
 #define SECURE_COPIES (0x02200000)	// for comparing, cleared before the card is loaded
 
 
